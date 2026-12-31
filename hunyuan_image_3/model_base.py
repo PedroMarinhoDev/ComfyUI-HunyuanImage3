@@ -74,6 +74,44 @@ class HunyuanImage3Model(comfy.model_base.BaseModel):
         # the dispatcher's pick for this model_type does not implement the contract; ours does
         self.model_sampling = HunyuanImage3Sampling(model_config)
 
+    def get_dynamic_vram__units(self):
+        """Place dense layers first in VBAR so they stay resident, and routed expert banks + wte last.
+
+        Without this hook, ModelPatcherDynamic sorts VBAR allocations largest-first: wte (1.09 GB)
+        and the 64 routed expert banks (~43.5 GB in W4A8) occupy the low offsets, pushing all 32
+        layers' dense projections (~1.45 GB total) above the VRAM watermark where every single token
+        and diffusion step misses on them.
+        """
+        dm = self.diffusion_model
+        dynamic_units = []
+        last_dynamic_units = []
+        for layer in dm.model.layers:
+            dynamic_units.extend([
+                layer.input_layernorm,
+                layer.self_attn,
+                layer.post_attention_layernorm,
+                layer.mlp.shared_mlp,
+                layer.mlp.gate,
+            ])
+            last_dynamic_units.extend([
+                layer.mlp.experts_gate_up_proj,
+                layer.mlp.experts_down_proj,
+            ])
+        dynamic_units.extend([
+            dm.vision_aligner,
+            dm.patch_embed,
+            dm.final_layer,
+            dm.time_embed,
+            dm.time_embed_2,
+            dm.timestep_emb,
+        ])
+        for name in ("guidance_emb", "timestep_r_emb"):
+            mod = getattr(dm, name, None)
+            if mod is not None:
+                dynamic_units.append(mod)
+        last_dynamic_units.append(dm.model.wte)
+        return dynamic_units, last_dynamic_units
+
     def extra_conds(self, **kwargs):
         """Surface the token ids and the guidance embedding to the diffusion model.
 

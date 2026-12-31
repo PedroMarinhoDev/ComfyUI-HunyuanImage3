@@ -79,9 +79,10 @@ def build_input_embeddings(model, sequence, latents, timestep, guidance, timeste
     generated block.
     """
     from .model import _as_list
+    from .ops import embed_tokens
 
     ids = sequence["ids"]
-    embeds = model.model.wte(ids.unsqueeze(0))
+    embeds = embed_tokens(model.model.wte, ids.unsqueeze(0))
     dtype, device = embeds.dtype, ids.device
 
     if latents is not None:

@@ -25,7 +25,9 @@ import comfy.utils
 import folder_paths
 
 from .loader import weight_fingerprint
-from .model import build_rope_freqs
+from .model import LayerKVCache, build_rope_freqs
+from .ops import (ExpertDecodeCache, all_expert_banks_resident, dense_vbar_end, embed_single_token,
+                  embed_tokens, expert_decode_context, expert_pair_nbytes)
 from .pipeline import build_attention_mask, build_input_embeddings
 from .tokenizer import build_text_sequence
 
@@ -127,42 +129,180 @@ def load_head(path, model_type, config):
     return patcher
 
 
-def _next_token(logits, history, do_sample, temperature, top_p, top_k, repetition_penalty, generator=None):
-    """One token from one step's logits, the way HF's generation does it.
-
-    The repetition penalty is applied whether or not sampling is on, which is HF's behaviour and why it
-    can change a greedy run. Everything after that is skipped when `do_sample` is false.
-    """
-    scores = logits.float()
-    if repetition_penalty != 1.0 and history:
+def _apply_repetition_penalty(scores, history, repetition_penalty, seen_mask=None):
+    if repetition_penalty == 1.0:
+        return scores
+    if seen_mask is not None:
+        return torch.where(
+            seen_mask,
+            torch.where(scores > 0, scores / repetition_penalty, scores * repetition_penalty),
+            scores)
+    if history:
         seen = torch.tensor(sorted(set(history)), device=scores.device, dtype=torch.long)
         values = scores[seen]
         scores[seen] = torch.where(values > 0, values / repetition_penalty, values * repetition_penalty)
-    if not do_sample:
-        return int(scores.argmax())
+    return scores
+
+
+def _filtered_probs(logits, history, temperature, top_p, top_k, repetition_penalty, seen_mask=None):
+    """Apply repetition penalty, temperature, top_k and top_p; return `(probs, indices_or_None)`."""
+    scores = _apply_repetition_penalty(logits.float(), history, repetition_penalty, seen_mask=seen_mask)
     scores = scores / max(temperature, 1e-5)
     if top_k:
-        cutoff = torch.topk(scores, min(top_k, scores.shape[-1]))[0][-1]
-        scores = scores.masked_fill(scores < cutoff, float("-inf"))
+        values, indices = torch.topk(scores, min(top_k, scores.shape[-1]))
+        if top_p < 1.0:
+            probs = torch.softmax(values, dim=-1)
+            # keep the token that crosses the threshold, as HF's shifted cumulative does
+            remove = probs.cumsum(dim=-1) - probs > top_p
+            values = values.masked_fill(remove, float("-inf"))
+        return torch.softmax(values, dim=-1), indices
     if top_p < 1.0:
         ordered, order = torch.sort(scores, descending=True)
         probs = torch.softmax(ordered, dim=-1)
         # keep the token that crosses the threshold, as HF's shifted cumulative does
         remove = probs.cumsum(dim=-1) - probs > top_p
         ordered = ordered.masked_fill(remove, float("-inf"))
-        scores = torch.empty_like(scores).scatter_(0, order, ordered)
-    return int(torch.multinomial(torch.softmax(scores, dim=-1), 1, generator=generator))
+        return torch.softmax(ordered, dim=-1), order
+    return torch.softmax(scores, dim=-1), None
+
+
+def _next_token(logits, history, do_sample, temperature, top_p, top_k, repetition_penalty,
+                generator=None, seen_mask=None):
+    """One token from one step's logits, the way HF's generation does it.
+
+    The repetition penalty is applied whether or not sampling is on, which is HF's behaviour and why it
+    can change a greedy run. Everything after that is skipped when `do_sample` is false.
+    """
+    if not do_sample:
+        scores = _apply_repetition_penalty(logits.float(), history, repetition_penalty, seen_mask=seen_mask)
+        return int(scores.argmax())
+    probs, indices = _filtered_probs(
+        logits, history, temperature, top_p, top_k, repetition_penalty, seen_mask=seen_mask)
+    sampled = torch.multinomial(probs, 1, generator=generator)
+    return int(indices[sampled]) if indices is not None else int(sampled)
+
+
+def _ngram_draft(context_ids, max_draft=4, min_ngram=3, stop_set=()):
+    """Prompt-lookup n-gram drafter: copy up to `max_draft` tokens after the most recent match."""
+    total = len(context_ids)
+    if max_draft <= 0 or total < min_ngram + 1:
+        return []
+    max_n = min(6, total - 1)
+    search_floor = max(0, total - 2048)
+    for n in range(max_n, min_ngram - 1, -1):
+        needle = context_ids[total - n:]
+        first = needle[0]
+        limit = total - n
+        for idx in range(limit - 1, search_floor - 1, -1):
+            if context_ids[idx] == first and context_ids[idx + 1:idx + n] == needle[1:]:
+                draft = []
+                for tok in context_ids[idx + n:min(idx + n + max_draft, limit)]:
+                    if tok in stop_set:
+                        break
+                    draft.append(tok)
+                if draft:
+                    return draft
+    return []
+
+
+def _verify_draft_token(logits_row, draft_token, history, do_sample, temperature, top_p, top_k,
+                        repetition_penalty, generator=None, seen_mask=None):
+    """Exact speculative verification for one drafted token.
+
+    Greedy verifies argmax equality. Sampling uses exact rejection sampling against a point-mass
+    draft: accept with probability `p(draft)`, otherwise sample from `p` with `draft` removed and
+    renormalized — mathematically identical marginal distribution to step-by-step decoding.
+    """
+    if not do_sample:
+        pred = _next_token(logits_row, history, False, temperature, top_p, top_k,
+                           repetition_penalty, generator, seen_mask=seen_mask)
+        return (pred == draft_token), pred
+
+    probs, indices = _filtered_probs(
+        logits_row, history, temperature, top_p, top_k, repetition_penalty, seen_mask=seen_mask)
+    if indices is None:
+        slot = draft_token
+        p_d = float(probs[slot])
+    else:
+        matches = (indices == draft_token).nonzero(as_tuple=False)
+        if matches.numel() == 0:
+            slot = None
+            p_d = 0.0
+        else:
+            slot = int(matches[0, 0])
+            p_d = float(probs[slot])
+
+    if p_d >= 1.0 - 1e-12:
+        return True, draft_token
+    if p_d > 0.0:
+        u = float(torch.rand((), generator=generator, device=probs.device))
+        if u < p_d:
+            return True, draft_token
+        residual = probs.clone()
+        residual[slot] = 0.0
+        total = residual.sum()
+        if float(total) <= 0.0:
+            return True, draft_token
+        probs = residual / total
+    sampled = torch.multinomial(probs, 1, generator=generator)
+    replacement = int(indices[sampled]) if indices is not None else int(sampled)
+    return False, replacement
+
+
+def _setup_decode_acceleration(model, patcher, device, dtype, max_len, initial_cap):
+    """Prepare the decode-scoped expert LRU cache (or resident-bank mode) after prefill.
+
+    Returns `(decode_cache, prefer_resident_bank, vbar, vbar_evicted)`.
+    """
+    if (device.type != "cuda"
+            or os.environ.get("HUNYUAN_IMAGE_3_NO_REWRITE_CACHE")
+            or not hasattr(model.model, "layers")
+            or len(model.model.layers) == 0):
+        return None, False, None, False
+
+    config = model.config
+    vbar = patcher._vbar_get() if (patcher is not None and hasattr(patcher, "_vbar_get")) else None
+    if vbar is not None and all_expert_banks_resident(model, vbar):
+        return None, True, vbar, False
+
+    vbar_evicted = False
+    if vbar is not None:
+        dense_end = dense_vbar_end(model)
+        excess = max(0, vbar.loaded_size() - dense_end)
+        if excess > 0:
+            vbar.free_memory(excess)
+            vbar_evicted = True
+        comfy.model_management.reset_cast_buffers()
+        comfy.model_management.soft_empty_cache()
+
+    layer0 = model.model.layers[0]
+    pair_bytes = expert_pair_nbytes(layer0.mlp.experts_gate_up_proj, layer0.mlp.experts_down_proj)
+    free_vram = comfy.model_management.get_free_memory(device)
+    total_vram = comfy.model_management.get_total_memory(device)
+    remaining_kv = max(0, max_len - initial_cap)
+    kv_elem = torch.empty((), dtype=dtype).element_size()
+    kv_growth_bytes = (config.num_hidden_layers * 2 * config.num_key_value_heads
+                       * config.attention_head_dim * remaining_kv * kv_elem)
+    headroom = min(2 * 2**30, int(total_vram * 0.15)) + kv_growth_bytes
+    budget = max(0, free_vram - headroom)
+    max_experts = config.num_hidden_layers * config.num_experts
+    capacity = min(max_experts, budget // pair_bytes) if pair_bytes > 0 else 0
+    decode_cache = ExpertDecodeCache(
+        device=device, capacity=capacity,
+        use_async=comfy.model_management.device_supports_non_blocking(device))
+    return decode_cache, False, vbar, vbar_evicted
 
 
 def generate_text(model, head, sequence, *, stop_tokens, transitions=None, max_new_tokens=2048,
                   temperature=1.0, top_p=1.0, top_k=0, repetition_penalty=1.0, do_sample=False,
-                  seed=None, cond_latent=None, cond_vit=None, device=None, dtype=None, verbose=False):
+                  seed=None, cond_latent=None, cond_vit=None, device=None, dtype=None, verbose=False,
+                  patcher=None):
     """Autoregressive decode from `sequence` (a `build_text_sequence` result), with a per-call KV cache.
 
     `model` is the `HunyuanImage3` nn.Module and `head` the `CotHead`. The prefill embeds the
     conditioning images exactly as the image stage does (clean `t = 0`, bidirectional inside each
-    image), so the text is written looking at them. One `[keys, values]` pair per layer is created
-    here and dropped when this returns — the repo's rule for temporary caches.
+    image), so the text is written looking at them. One `LayerKVCache` per layer is created here and
+    dropped when this returns — the repo's rule for temporary caches.
 
     `transitions` mirrors the reference's `stage_transitions` (distil_modeling:3274): a dict from a stop
     token to the tokens forced in after it, after which generation continues. That is how `</think>`
@@ -171,61 +311,180 @@ def generate_text(model, head, sequence, *, stop_tokens, transitions=None, max_n
     Returns `{"tokens": [...]}`, the generated tokens with transition tokens included.
     """
     config = model.config
-    device = device if device is not None else sequence["ids"].device
+    device = torch.device(device if device is not None else sequence["ids"].device)
     dtype = dtype if dtype is not None else model.dtype
-    ids = sequence["ids"].to(device)
-    prompt_length = ids.shape[0]
-    blocks = sequence.get("cond_blocks", [])
-    rope_image_info = []
-    for block in blocks:
-        rope_image_info += [(block["vae_slice"], (block["token_height"], block["token_width"])),
-                            (block["vit_slice"], (block["patch_height"], block["patch_width"]))]
-    cache = [[None, None] for _ in range(config.num_hidden_layers)]
-    freqs = build_rope_freqs(prompt_length + max_new_tokens, config.attention_head_dim, rope_image_info,
-                             config.rope_theta, device=device)
-    generator = None
-    if do_sample and seed is not None:
-        generator = torch.Generator(device=device).manual_seed(seed)
+    with torch.no_grad():
+        ids = sequence["ids"].to(device)
+        prompt_length = ids.shape[0]
+        blocks = sequence.get("cond_blocks", [])
+        rope_image_info = []
+        for block in blocks:
+            rope_image_info += [(block["vae_slice"], (block["token_height"], block["token_width"])),
+                                (block["vit_slice"], (block["patch_height"], block["patch_width"]))]
+        max_len = prompt_length + max_new_tokens
+        initial_cap = min(max_len, prompt_length + 512)
+        cache = [LayerKVCache(max_len, initial_cap=initial_cap) for _ in range(config.num_hidden_layers)]
+        freqs = build_rope_freqs(max_len, config.attention_head_dim, rope_image_info,
+                                 config.rope_theta, device=device)
+        generator = None
+        if do_sample and seed is not None:
+            generator = torch.Generator(device=device).manual_seed(seed)
 
-    embeds = build_input_embeddings(model, dict(sequence, ids=ids), None, None, None, None,
-                                    cond_latent=cond_latent, cond_vit=cond_vit)
-    mask = build_attention_mask({"full_attention_slices": [block["joint_slice"] for block in blocks]},
-                                prompt_length, dtype, device)
-    hidden = model.model(embeds, freqs[:, :, :prompt_length], mask, cache)
-    logits = head(hidden[:, -1])[0]
+        embeds = build_input_embeddings(model, dict(sequence, ids=ids), None, None, None, None,
+                                        cond_latent=cond_latent, cond_vit=cond_vit)
+        mask = build_attention_mask({"full_attention_slices": [block["joint_slice"] for block in blocks]},
+                                    prompt_length, dtype, device)
+        hidden = model.model(embeds, freqs[:, :, :prompt_length], mask, cache)
+        logits = head(hidden[:, -1])[0]
+        del embeds, mask, hidden
 
-    def feed(token, position):
-        step = model.model.wte(torch.tensor([[token]], device=device))
-        return head(model.model(step, freqs[:, :, position:position + 1], None, cache)[:, -1])[0]
+        decode_cache, prefer_resident_bank, vbar, vbar_evicted = _setup_decode_acceleration(
+            model, patcher, device, dtype, max_len, initial_cap)
 
-    pending = dict(transitions or {})
-    generated = []
-    position = prompt_length
-    start = time.time()
-    while len(generated) < max_new_tokens:
-        # a long autoregressive stage has to honour ComfyUI's cancel: without this the queue's
-        # `interrupt` is only noticed by the sampler, which runs later
-        comfy.model_management.throw_exception_if_processing_interrupted()
-        token = _next_token(logits, generated, do_sample, temperature, top_p, top_k, repetition_penalty, generator)
-        generated.append(token)
-        if token in stop_tokens and token not in pending:
-            break
-        logits = feed(token, position)
-        position += 1
-        # the reference's `_StageTransitionLogitsProcessor`: the stop token is fed like any other, and
-        # the transition's tokens are then forced in after it, once per transition
-        for extra in pending.pop(token, ()):
-            generated.append(extra)
-            logits = feed(extra, position)
-            position += 1
-        if verbose and len(generated) % 8 == 0:
+        def feed(token, position):
+            step = embed_single_token(model.model.wte, token, device, dtype=dtype)
+            return head(model.model(step, freqs[:, :, position:position + 1], None, cache)[:, -1])[0]
+
+        def feed_many(tokens, start_position):
+            length = len(tokens)
+            ids_t = torch.tensor([tokens], dtype=torch.long, device=device)
+            step = embed_tokens(model.model.wte, ids_t, dtype=dtype)
+            total = start_position + length
+            keep = torch.ones((length, total), dtype=torch.bool, device=device)
+            keep[:, start_position:] = torch.ones((length, length), dtype=torch.bool, device=device).tril(diagonal=0)
+            causal_mask = torch.zeros((1, 1, length, total), dtype=dtype, device=device).masked_fill(
+                ~keep, float("-inf"))
+            return head(model.model(step, freqs[:, :, start_position:total], causal_mask, cache))[0]
+
+        use_speculative = (hasattr(model.model, "layers")
+                           and not os.environ.get("HUNYUAN_IMAGE_3_NO_SPECULATIVE"))
+        stop_set = set(stop_tokens)
+        seen_mask = (torch.zeros(logits.shape[-1], dtype=torch.bool, device=device)
+                     if repetition_penalty != 1.0 else None)
+        pending = dict(transitions or {})
+        generated = []
+        context_ids = ids.tolist()
+        position = prompt_length
+        spec_drafted = 0
+        spec_accepted = 0
+        last_report_bucket = 0
+        start = time.time()
+        try:
+            with expert_decode_context(decode_cache, prefer_resident_bank):
+                done = False
+                while not done and len(generated) < max_new_tokens:
+                    # a long autoregressive stage has to honour ComfyUI's cancel: without this the queue's
+                    # `interrupt` is only noticed by the sampler, which runs later
+                    comfy.model_management.throw_exception_if_processing_interrupted()
+                    token = _next_token(logits, generated, do_sample, temperature, top_p, top_k,
+                                        repetition_penalty, generator, seen_mask=seen_mask)
+                    generated.append(token)
+                    context_ids.append(token)
+                    if seen_mask is not None:
+                        seen_mask[token] = True
+                    if token in stop_set and token not in pending:
+                        break
+
+                    if token in pending:
+                        logits = feed(token, position)
+                        position += 1
+                        # the reference's `_StageTransitionLogitsProcessor`: the stop token is fed like any other,
+                        # and the transition's tokens are then forced in after it, once per transition
+                        for extra in pending.pop(token, ()):
+                            generated.append(extra)
+                            context_ids.append(extra)
+                            if seen_mask is not None:
+                                seen_mask[extra] = True
+                            logits = feed(extra, position)
+                            position += 1
+                    else:
+                        remaining = min(max_new_tokens - len(generated), max_len - (position + 1))
+                        draft = (_ngram_draft(context_ids, max_draft=min(4, remaining),
+                                              min_ngram=3, stop_set=stop_set | set(pending))
+                                 if use_speculative and remaining >= 1 else [])
+                        if draft:
+                            batch = [token] + draft
+                            batch_len = len(batch)
+                            spec_drafted += len(draft)
+                            verify_logits = feed_many(batch, position)
+                            all_accepted = True
+                            for j, d_tok in enumerate(draft):
+                                accepted, out_tok = _verify_draft_token(
+                                    verify_logits[j], d_tok, generated, do_sample, temperature,
+                                    top_p, top_k, repetition_penalty, generator, seen_mask=seen_mask)
+                                generated.append(out_tok)
+                                context_ids.append(out_tok)
+                                if seen_mask is not None:
+                                    seen_mask[out_tok] = True
+                                if accepted:
+                                    spec_accepted += 1
+                                    if len(generated) >= max_new_tokens:
+                                        discard = batch_len - (1 + j + 1)
+                                        if discard > 0:
+                                            for kv in cache:
+                                                kv.rollback(discard)
+                                        position += 1 + j + 1
+                                        all_accepted = False
+                                        done = True
+                                        break
+                                else:
+                                    discard = batch_len - (1 + j)
+                                    if discard > 0:
+                                        for kv in cache:
+                                            kv.rollback(discard)
+                                    position += 1 + j
+                                    all_accepted = False
+                                    if out_tok in stop_set and out_tok not in pending:
+                                        done = True
+                                        break
+                                    if len(generated) >= max_new_tokens:
+                                        done = True
+                                        break
+                                    logits = feed(out_tok, position)
+                                    position += 1
+                                    for extra in pending.pop(out_tok, ()):
+                                        generated.append(extra)
+                                        context_ids.append(extra)
+                                        if seen_mask is not None:
+                                            seen_mask[extra] = True
+                                        logits = feed(extra, position)
+                                        position += 1
+                                    break
+                            if all_accepted:
+                                position += batch_len
+                                logits = verify_logits[-1]
+                        else:
+                            logits = feed(token, position)
+                            position += 1
+
+                    if verbose and len(generated) // 8 > last_report_bucket:
+                        last_report_bucket = len(generated) // 8
+                        elapsed = time.time() - start
+                        print(f"    rewriting: {len(generated)} tokens, {elapsed:.0f}s, "
+                              f"{elapsed / len(generated):.2f}s/token", flush=True)
+        finally:
+            if decode_cache is not None:
+                hits, misses = decode_cache.hits, decode_cache.misses
+                capacity = decode_cache.capacity
+                decode_cache.close()
+            else:
+                hits = misses = capacity = 0
+            if vbar_evicted and vbar is not None:
+                comfy.model_management.soft_empty_cache()
+                vbar.set_watermark(vbar.max_size)
+        if verbose:
             elapsed = time.time() - start
-            print(f"    rewriting: {len(generated)} tokens, {elapsed:.0f}s, "
-                  f"{elapsed / len(generated):.2f}s/token", flush=True)
-    if verbose:
-        elapsed = time.time() - start
-        print(f"  rewriting: {len(generated)} tokens in {elapsed:.0f}s "
-              f"({elapsed / max(len(generated), 1):.2f}s/token)", flush=True)
+            notes = []
+            if hits + misses > 0:
+                rate = 100.0 * hits / (hits + misses)
+                notes.append(f"cache {rate:.0f}% hit ({hits}/{hits + misses}, cap {capacity})")
+            elif prefer_resident_bank:
+                notes.append("full VRAM banks")
+            if spec_drafted > 0:
+                notes.append(f"spec {spec_accepted}/{spec_drafted} accepted")
+            extra_note = f", {', '.join(notes)}" if notes else ""
+            print(f"  rewriting: {len(generated)} tokens in {elapsed:.0f}s "
+                  f"({elapsed / max(len(generated), 1):.2f}s/token{extra_note})", flush=True)
     return {"tokens": generated}
 
 
@@ -285,7 +544,7 @@ def run_rewrite(patcher, settings, prompt, system_prompt, cond_images=(), cond_l
             temperature=settings.temperature, top_p=settings.top_p, top_k=settings.top_k,
             repetition_penalty=settings.repetition_penalty, seed=settings.seed,
             cond_latent=cond_latent, cond_vit=cond_vit,
-            device=device, dtype=diffusion_model.dtype, verbose=True)
+            device=device, dtype=diffusion_model.dtype, verbose=True, patcher=patcher)
 
     opening = think if think_first else recaption
     cot_text = tokenizer.decode([opening] + result["tokens"], skip_special_tokens=False)

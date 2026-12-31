@@ -18,7 +18,7 @@ import contextlib
 from comfy.ldm.modules.attention import optimized_attention_masked
 
 from .lookahead import LayerLookahead
-from .ops import expert_linear_sliced
+from .ops import expert_linear_sliced, get_active_decode_state, is_sliced_eligible
 
 
 @dataclass
@@ -651,6 +651,46 @@ class UNetUp(nn.Module):
         return self.model[1](x)
 
 
+class LayerKVCache:
+    """Pre-allocated growing KV cache for one transformer layer during autoregressive decode.
+
+    Avoids per-token `torch.cat` reallocation and copies over the entire history across 32 layers.
+    """
+
+    def __init__(self, max_len, initial_cap=None):
+        self.max_len = int(max_len)
+        self.initial_cap = int(initial_cap) if initial_cap is not None else self.max_len
+        self.k = None
+        self.v = None
+        self.length = 0
+
+    def update(self, key, value):
+        seq = key.shape[2]
+        end = self.length + seq
+        if self.k is None:
+            cap = max(end, self.initial_cap)
+            bsz, kv_heads, _, head_dim = key.shape
+            self.k = torch.empty((bsz, kv_heads, cap, head_dim), dtype=key.dtype, device=key.device)
+            self.v = torch.empty((bsz, kv_heads, cap, head_dim), dtype=value.dtype, device=value.device)
+        elif end > self.k.shape[2]:
+            cur = self.k.shape[2]
+            new_cap = max(end, min(self.max_len, cur * 2) if cur < self.max_len else cur * 2)
+            bsz, kv_heads, _, head_dim = key.shape
+            new_k = torch.empty((bsz, kv_heads, new_cap, head_dim), dtype=key.dtype, device=key.device)
+            new_v = torch.empty((bsz, kv_heads, new_cap, head_dim), dtype=value.dtype, device=value.device)
+            new_k[:, :, :self.length] = self.k[:, :, :self.length]
+            new_v[:, :, :self.length] = self.v[:, :, :self.length]
+            self.k, self.v = new_k, new_v
+        self.k[:, :, self.length:end] = key
+        self.v[:, :, self.length:end] = value
+        self.length = end
+        return self.k[:, :, :end], self.v[:, :, :end]
+
+    def rollback(self, discard):
+        """Discard the last `discard` cached positions (used when speculative tokens are rejected)."""
+        self.length = max(0, self.length - int(discard))
+
+
 class HunyuanImage3Attention(nn.Module):
     def __init__(self, config, dtype=None, device=None, operations=None):
         super().__init__()
@@ -698,12 +738,18 @@ class HunyuanImage3Attention(nn.Module):
         # only the positions being processed — every row of the prompt on the first call, one row per
         # token after that — and `attention_mask` is None when a single query attends to all keys.
         if kv_cache is not None:
-            if kv_cache[0] is None:
+            if isinstance(kv_cache, LayerKVCache):
+                key, value = kv_cache.update(key, value)
+            elif kv_cache[0] is None:
                 kv_cache[0], kv_cache[1] = key, value
             else:
                 key = torch.cat([kv_cache[0], key], dim=2)
                 value = torch.cat([kv_cache[1], value], dim=2)
                 kv_cache[0], kv_cache[1] = key, value
+
+        if attention_mask is None and hap is None and query.shape[2] == 1:
+            return F.scaled_dot_product_attention(
+                query, key, value, enable_gqa=(self.num_heads != self.num_key_value_heads))
 
         key, value = comfy.ops.repeat_kv_for_gqa(key, value, self.num_heads, -3)
         if hap is None:
@@ -771,6 +817,35 @@ class HunyuanImage3MoE(nn.Module):
         top_k_weights, top_k_index = self.gate(flat)
         top_k_weights = top_k_weights.to(hidden_states.dtype)
 
+        decode_cache, prefer_resident_bank = get_active_decode_state()
+        if (flat.shape[0] == 1
+                and not hasattr(self.experts_gate_up_proj, "_prefetch")
+                and not prefer_resident_bank):
+            weights = top_k_weights[0]
+            expert_ids = top_k_index[0].tolist()
+            if (decode_cache is not None
+                    and is_sliced_eligible(self.experts_gate_up_proj)
+                    and is_sliced_eligible(self.experts_down_proj)):
+                return decode_cache.run_moe_token(
+                    self, hidden_states, flat, expert_ids, weights, _swiglu)
+            combined = torch.empty((self.top_k, hidden_size),
+                                   dtype=hidden_states.dtype, device=hidden_states.device)
+            for slot_pos, expert_index in enumerate(expert_ids):
+                gate_up = expert_linear_sliced(self.experts_gate_up_proj, flat, expert_index)
+                expert_out = expert_linear_sliced(self.experts_down_proj, _swiglu(gate_up), expert_index)
+                combined[slot_pos] = (expert_out[0] * weights[slot_pos]).to(combined.dtype)
+            return self.shared_mlp(hidden_states) + combined.sum(dim=0).view(bsz, seq_len, hidden_size)
+
+        if (1 < flat.shape[0] <= 8
+                and decode_cache is not None
+                and not hasattr(self.experts_gate_up_proj, "_prefetch")
+                and not prefer_resident_bank
+                and is_sliced_eligible(self.experts_gate_up_proj)
+                and is_sliced_eligible(self.experts_down_proj)
+                and torch.unique(top_k_index).numel() * 2 < self.num_experts):
+            return decode_cache.run_moe_batch(
+                self, hidden_states, flat, top_k_weights, top_k_index, _swiglu)
+
         # Group the (slot, token) routing pairs by expert once per layer. The previous form
         # ran `.item()` + `torch.where` per expert: two GPU->CPU waits for each of 64 experts
         # x 32 layers, leaving the GPU ~35% busy behind one saturated CPU thread. One stable
@@ -794,7 +869,8 @@ class HunyuanImage3MoE(nn.Module):
         # `test_expert_cast_paths_agree` asserts it — so the choice is purely about what gets moved.
         # A bank the layer prefetch already faulted in costs nothing more to use whole, so the bank path
         # takes it whatever the routing says.
-        full_bank = (len(expert_hit) * 2 >= self.num_experts
+        full_bank = (prefer_resident_bank
+                     or len(expert_hit) * 2 >= self.num_experts
                      or hasattr(self.experts_gate_up_proj, "_prefetch"))
         gate_up_bank = (self.experts_gate_up_proj.bank_resident(flat) if full_bank
                         else contextlib.nullcontext(self.experts_gate_up_proj))

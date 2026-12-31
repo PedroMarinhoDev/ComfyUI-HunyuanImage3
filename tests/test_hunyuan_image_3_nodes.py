@@ -350,3 +350,30 @@ def test_a_published_bank_loads_and_runs_on_this_comfyui(fmt):
         core = host.bank.expert_linear(x, expert)
         assert torch.equal(core, expert_linear_sliced(host.bank, x, expert))
         assert ((core.float() - reference).norm() / reference.norm()).item() < 0.02
+
+
+def test_intermediate_sigma_and_oversized_vit_guards():
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3
+    from comfy.ldm.hunyuan_image_3.ops import QuantlessMoEOps
+    from test_hunyuan_image_3 import make_params
+
+    torch.manual_seed(0)
+    params = make_params(vocab_size=64, patch_embed_hidden_dim=32, num_hidden_layers=1,
+                         num_experts=4, moe_topk=2, moe_intermediate_size=16, hidden_size=32,
+                         num_attention_heads=4, num_key_value_heads=2, attention_head_dim=8,
+                         vae_latent_channels=32, image_token_id=10, cfg_distilled=True, use_meanflow=True)
+    model = HunyuanImage3(params, dtype=torch.float32, device="cpu", operations=QuantlessMoEOps)
+
+    # Conditioning vit has 6 tokens while vit_slice has only 4 slots; intermediate sigma 0.85 is absent from schedule.
+    cond_latent = [torch.randn(1, 32, 2, 2)]
+    cond_vit = [torch.randn(1, 6, 32)]
+    cond_vit_grid = [torch.tensor([2, 2])]
+    ids = torch.tensor([1, 2, 10, 10, 10, 10, 3, 10, 10, 10, 10, 4, 5, 6, 7, 10, 10, 10, 10])
+    sample_sigmas = torch.tensor([1.0, 0.7, 0.3, 0.0])
+    sigma = torch.tensor([0.85])
+    x = torch.randn(1, 32, 1, 2, 2)
+    with torch.no_grad():
+        out = model(x, sigma * 1000.0, guidance=torch.tensor([2500.0]), ids=ids,
+                    cond_latent=cond_latent, cond_vit=cond_vit, cond_vit_grid=cond_vit_grid,
+                    transformer_options={"sample_sigmas": sample_sigmas, "sigmas": sigma})
+    assert out.shape == x.shape and torch.isfinite(out).all()

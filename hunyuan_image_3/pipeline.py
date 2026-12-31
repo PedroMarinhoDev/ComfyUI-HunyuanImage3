@@ -113,7 +113,8 @@ def build_input_embeddings(model, sequence, latents, timestep, guidance, timeste
             f"conditioning patch_embed grid {cond_h}x{cond_w} != sequence grid"
         embeds[0, block["vae_slice"]] = cond_emb[0].to(dtype)
         embeds[0, block["timestep_position"]] = clean_timestep
-        embeds[0, block["vit_slice"]] = vit.reshape(-1, embeds.shape[-1]).to(device=device, dtype=dtype)
+        # Guard against shape mismatch when padded tower tokens exceed the slice length.
+        embeds[0, block["vit_slice"]] = vit.reshape(-1, embeds.shape[-1]).to(device=device, dtype=dtype)[:block["vit_slice"].stop - block["vit_slice"].start]
     return embeds
 
 

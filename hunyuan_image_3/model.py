@@ -963,14 +963,16 @@ class HunyuanImage3(nn.Module):
         if sample_sigmas is None or sigmas is None:
             raise ValueError("HunyuanImage3 needs the sampler's schedule (sample_sigmas) to resolve timestep_r")
         index = torch.where(sigmas.flatten()[0] == sample_sigmas)[0]
-        timestep_r = (sample_sigmas[index[0] + 1] * NUM_TRAIN_TIMESTEPS).reshape(1).to(device=device, dtype=torch.float32)
+        # Guard against IndexError when a sampler evaluates an intermediate sigma not in sample_sigmas.
+        idx = index[0] if index.numel() > 0 else 0
+        timestep_r = (sample_sigmas[idx + 1] * NUM_TRAIN_TIMESTEPS).reshape(1).to(device=device, dtype=torch.float32)
 
         # Spectrum skips the block stack on some steps and forecasts the image hidden states instead.
         # The step index is the sampler's own, taken from the schedule it is actually running, so a
         # sampler that calls the model more than once per step still follows one plan and both guidance
         # passes agree on which steps run.
         spectrum = transformer_options.get("hy3_spectrum")
-        step_index = int(index[0])
+        step_index = int(index[0]) if index is not None and index.numel() > 0 else 0
         key = t = None
         run_stack = True
         if spectrum is not None:

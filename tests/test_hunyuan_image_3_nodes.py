@@ -350,3 +350,264 @@ def test_a_published_bank_loads_and_runs_on_this_comfyui(fmt):
         core = host.bank.expert_linear(x, expert)
         assert torch.equal(core, expert_linear_sliced(host.bank, x, expert))
         assert ((core.float() - reference).norm() / reference.norm()).item() < 0.02
+
+
+# ------------------------------------------------------------------------------------ rewrite speedups
+
+def test_dynamic_vram_units_place_dense_layers_before_expert_banks_and_wte_last():
+    from comfy.ldm.hunyuan_image_3.model_base import HunyuanImage3Model, HunyuanImage3ModelConfig
+    from comfy.ldm.hunyuan_image_3.ops import QuantlessMoEOps
+    from test_hunyuan_image_3 import make_params
+
+    params = make_params(vocab_size=64, patch_embed_hidden_dim=64, num_hidden_layers=2)
+    cfg = HunyuanImage3ModelConfig(params, None, {"shift": 3.0}, dtype=torch.bfloat16,
+                                   custom_operations=QuantlessMoEOps)
+    wrapper = HunyuanImage3Model(cfg, device="cpu")
+    dm = wrapper.diffusion_model
+
+    first, last = wrapper.get_dynamic_vram__units()
+    first_ids = {id(m) for m in first}
+    last_ids = {id(m) for m in last}
+
+    for layer in dm.model.layers:
+        for dense in (layer.input_layernorm, layer.self_attn, layer.post_attention_layernorm,
+                      layer.mlp.shared_mlp, layer.mlp.gate):
+            assert id(dense) in first_ids
+        for bank in (layer.mlp.experts_gate_up_proj, layer.mlp.experts_down_proj):
+            assert id(bank) in last_ids
+    for dense in (dm.vision_aligner, dm.patch_embed, dm.final_layer,
+                  dm.time_embed, dm.time_embed_2, dm.timestep_emb,
+                  dm.guidance_emb, dm.timestep_r_emb):
+        assert id(dense) in first_ids
+    assert last[-1] is dm.model.wte
+    assert first_ids.isdisjoint(last_ids)
+
+
+def test_layer_kv_cache_matches_full_attention_and_grows():
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3Attention, LayerKVCache, build_rope_freqs
+    from test_hunyuan_image_3 import init_op_modules, make_params, ops_for
+
+    torch.manual_seed(0)
+    config = make_params()
+    dtype = torch.float32
+    module = HunyuanImage3Attention(config, dtype=dtype, operations=ops_for(dtype))
+    init_op_modules(module, dtype)
+
+    seq_len = 10
+    hidden_states = torch.randn(1, seq_len, config.hidden_size)
+    freqs = build_rope_freqs(seq_len, config.attention_head_dim, [], config.rope_theta)
+    mask = torch.zeros(1, 1, seq_len, seq_len).masked_fill(
+        ~torch.ones(seq_len, seq_len, dtype=torch.bool).tril(), float("-inf"))
+
+    whole = module(hidden_states, freqs, mask)
+
+    cache = LayerKVCache(max_len=seq_len, initial_cap=3)
+    steps = [module(hidden_states[:, :2], freqs[:, :, :2], mask[:, :, :2, :2], cache)]
+    for pos in range(2, seq_len):
+        steps.append(module(hidden_states[:, pos:pos + 1], freqs[:, :, pos:pos + 1], None, cache))
+    stepwise = torch.cat(steps, dim=1)
+
+    assert torch.allclose(whole, stepwise, atol=1e-5, rtol=1e-4)
+    assert cache.length == seq_len
+    assert cache.k.shape[1] == config.num_key_value_heads
+    assert cache.k.shape[2] >= seq_len
+
+
+@pytest.mark.parametrize("capacity", [0, 2, 16])
+def test_expert_decode_cache_matches_exact_moe_forward(capacity):
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3MoE
+    from comfy.ldm.hunyuan_image_3.ops import (ExpertDecodeCache, QuantlessMoEOps,
+                                               expert_decode_context)
+    from test_hunyuan_image_3 import make_params
+
+    torch.manual_seed(7)
+    config = make_params(num_experts=8, moe_topk=2, moe_intermediate_size=16, hidden_size=32)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16
+    moe = HunyuanImage3MoE(config, dtype=dtype, device="cpu", operations=QuantlessMoEOps)
+    with torch.no_grad():
+        for p in moe.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
+
+    for dense in (moe.shared_mlp, moe.gate):
+        dense.to(device)
+
+    xs = [torch.randn(1, 1, config.hidden_size, device=device, dtype=dtype) for _ in range(6)]
+    expected = []
+    with expert_decode_context(None, prefer_resident_bank=True):
+        for x in xs:
+            expected.append(moe(x))
+
+    cache = ExpertDecodeCache(device=device, capacity=capacity, use_async=device.type == "cuda")
+    try:
+        with expert_decode_context(cache, prefer_resident_bank=False):
+            got = [moe(x) for x in xs]
+            got_repeat = [moe(x) for x in xs]
+    finally:
+        hits, misses = cache.hits, cache.misses
+        cache.close()
+
+    for out_ref, out_got, out_rep in zip(expected, got, got_repeat):
+        torch.testing.assert_close(out_got, out_ref, atol=0, rtol=0)
+        torch.testing.assert_close(out_rep, out_ref, atol=0, rtol=0)
+    assert hits + misses == len(xs) * 2 * config.moe_topk
+    if capacity == 0:
+        assert hits == 0 and misses == len(xs) * 2 * config.moe_topk
+    elif capacity == 16:
+        assert hits > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the quantized kernels need CUDA")
+@pytest.mark.parametrize("fmt", ["w4a8", "int8_convrot"])
+def test_expert_decode_cache_matches_published_quantized_bank(fmt):
+    import comfy.ops
+    from safetensors import safe_open
+
+    from comfy.ldm.hunyuan_image_3.loader import shared_codebooks
+    from comfy.ldm.hunyuan_image_3.model import _swiglu
+    from comfy.ldm.hunyuan_image_3.ops import ExpertDecodeCache, expert_linear_sliced
+
+    path = os.path.join(MODELS_DIR, f"hunyuan_image_3_instruct_distil_{fmt}.safetensors")
+    if not os.path.exists(path):
+        pytest.skip(f"{os.path.basename(path)} not present")
+
+    ops_cls = comfy.ops.mixed_precision_ops({}, torch.bfloat16)
+    moe = torch.nn.Module()
+    moe.top_k = 2
+    moe.shared_mlp = lambda h: torch.zeros_like(h)
+    moe.experts_gate_up_proj = ops_cls.MoEExperts(64, 4096, 6144, bias=False, device="cpu")
+    moe.experts_down_proj = ops_cls.MoEExperts(64, 3072, 4096, bias=False, device="cpu")
+    with safe_open(path, "pt") as handle:
+        gu_prefix = "model.layers.0.mlp.experts_gate_up_proj."
+        dn_prefix = "model.layers.0.mlp.experts_down_proj."
+        gu_sd = {k[len(gu_prefix):]: handle.get_tensor(k) for k in handle.keys() if k.startswith(gu_prefix)}
+        dn_sd = {k[len(dn_prefix):]: handle.get_tensor(k) for k in handle.keys() if k.startswith(dn_prefix)}
+    shared_codebooks(gu_sd)
+    shared_codebooks(dn_sd)
+    combined_sd = {f"experts_gate_up_proj.{k}": v for k, v in gu_sd.items()}
+    combined_sd.update({f"experts_down_proj.{k}": v for k, v in dn_sd.items()})
+    moe.load_state_dict(combined_sd, strict=False)
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 4096, device="cuda", dtype=torch.bfloat16)
+    flat = x.reshape(1, 4096)
+    expert_ids = [0, 63]
+    weights = torch.tensor([0.6, 0.4], device="cuda", dtype=torch.bfloat16)
+
+    ref = torch.zeros_like(flat)
+    for pos, e in enumerate(expert_ids):
+        gu = expert_linear_sliced(moe.experts_gate_up_proj, flat, e)
+        dn = expert_linear_sliced(moe.experts_down_proj, _swiglu(gu), e)
+        ref = ref + dn * weights[pos]
+    ref = ref.view(1, 1, 4096)
+
+    cache = ExpertDecodeCache(device="cuda", capacity=4, use_async=True)
+    try:
+        out1 = cache.run_moe_token(moe, x, flat, expert_ids, weights, _swiglu)
+        out2 = cache.run_moe_token(moe, x, flat, expert_ids, weights, _swiglu)
+    finally:
+        hits, misses = cache.hits, cache.misses
+        cache.close()
+
+    assert torch.equal(out1, ref)
+    assert torch.equal(out2, ref)
+    assert misses == 2 and hits == 2
+
+
+@pytest.mark.parametrize("capacity", [0, 4, 16])
+def test_expert_decode_cache_batch_matches_exact_moe_forward(capacity):
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3MoE
+    from comfy.ldm.hunyuan_image_3.ops import (ExpertDecodeCache, QuantlessMoEOps,
+                                               expert_decode_context)
+    from test_hunyuan_image_3 import make_params
+
+    torch.manual_seed(11)
+    config = make_params(num_experts=32, moe_topk=2, moe_intermediate_size=16, hidden_size=32)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16
+    moe = HunyuanImage3MoE(config, dtype=dtype, device="cpu", operations=QuantlessMoEOps)
+    with torch.no_grad():
+        for p in moe.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
+    for dense in (moe.shared_mlp, moe.gate):
+        dense.to(device)
+
+    x = torch.randn(1, 5, config.hidden_size, device=device, dtype=dtype)
+    with expert_decode_context(None, prefer_resident_bank=True):
+        ref = moe(x)
+
+    cache = ExpertDecodeCache(device=device, capacity=capacity, use_async=device.type == "cuda")
+    try:
+        with expert_decode_context(cache, prefer_resident_bank=False):
+            got1 = moe(x)
+            got2 = moe(x)
+    finally:
+        hits, misses = cache.hits, cache.misses
+        cache.close()
+
+    torch.testing.assert_close(got1, ref, atol=0, rtol=0)
+    torch.testing.assert_close(got2, ref, atol=0, rtol=0)
+    if capacity == 16:
+        assert hits > 0 and misses > 0
+
+
+def test_next_token_sampling_filters():
+    from comfy.ldm.hunyuan_image_3.rewrite import _next_token
+
+    logits = torch.tensor([2.0, 5.0, -1.0, 4.0, 0.5])
+    assert _next_token(logits, [], False, 1.0, 1.0, 0, 1.0) == 1
+    seen_mask = torch.tensor([False, True, True, False, False])
+    assert _next_token(logits, [1, 2], False, 1.0, 1.0, 0, 2.0) == 3
+    assert _next_token(logits, [], False, 1.0, 1.0, 0, 2.0, seen_mask=seen_mask) == 3
+
+    g1 = torch.Generator().manual_seed(42)
+    g2 = torch.Generator().manual_seed(42)
+    samples1 = [_next_token(logits, [], True, 0.8, 0.9, 2, 1.0, g1) for _ in range(32)]
+    samples2 = [_next_token(logits, [], True, 0.8, 0.9, 2, 1.0, g2) for _ in range(32)]
+    assert samples1 == samples2
+    assert set(samples1).issubset({1, 3})
+
+    sharp = torch.tensor([0.0, 10.0, 0.0, 0.0, 0.0])
+    assert _next_token(sharp, [], True, 1.0, 0.5, 0, 1.0, torch.Generator().manual_seed(0)) == 1
+
+
+def test_speculative_ngram_decode_matches_standard_greedy_and_handles_transitions(monkeypatch):
+    from comfy.ldm.hunyuan_image_3.model import HunyuanImage3
+    from comfy.ldm.hunyuan_image_3.ops import QuantlessMoEOps
+    from comfy.ldm.hunyuan_image_3.rewrite import (_ngram_draft, _verify_draft_token,
+                                                   generate_text)
+    from test_hunyuan_image_3 import make_params
+
+    assert _ngram_draft([1, 2, 3, 4, 5, 6, 7, 1, 2, 3], max_draft=3, min_ngram=3) == [4, 5, 6]
+    assert _ngram_draft([1, 2, 3, 4, 5, 6, 7, 1, 2, 3], max_draft=3, min_ngram=3, stop_set={5}) == [4]
+
+    sharp_hit = torch.tensor([0.0, 20.0, 0.0, 0.0])
+    assert _verify_draft_token(sharp_hit, 1, [], True, 1.0, 1.0, 0, 1.0) == (True, 1)
+    accepted, repl = _verify_draft_token(sharp_hit, 0, [], True, 1.0, 1.0, 0, 1.0)
+    assert (not accepted) and repl == 1
+
+    torch.manual_seed(3)
+    params = make_params(vocab_size=32, patch_embed_hidden_dim=32, num_hidden_layers=2,
+                         num_experts=4, moe_topk=2, moe_intermediate_size=16, hidden_size=32,
+                         num_attention_heads=4, num_key_value_heads=2, attention_head_dim=8)
+    model = HunyuanImage3(params, dtype=torch.float32, device="cpu", operations=QuantlessMoEOps)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape) * 0.1)
+
+    head_w = torch.randn(32, 32) * 0.1
+
+    def head(h):
+        return h @ head_w.t()
+
+    seq = {"ids": torch.tensor([1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1, 2, 3])}
+    for rep in (1.0, 1.15):
+        monkeypatch.setenv("HUNYUAN_IMAGE_3_NO_SPECULATIVE", "1")
+        plain = generate_text(model, head, seq, stop_tokens=[30], transitions={29: [28]},
+                              max_new_tokens=20, do_sample=False, repetition_penalty=rep,
+                              device="cpu", dtype=torch.float32)
+        monkeypatch.delenv("HUNYUAN_IMAGE_3_NO_SPECULATIVE", raising=False)
+        spec = generate_text(model, head, seq, stop_tokens=[30], transitions={29: [28]},
+                             max_new_tokens=20, do_sample=False, repetition_penalty=rep,
+                             device="cpu", dtype=torch.float32)
+        assert spec["tokens"] == plain["tokens"], f"mismatch at repetition_penalty={rep}"

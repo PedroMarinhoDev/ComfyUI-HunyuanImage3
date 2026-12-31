@@ -350,3 +350,119 @@ def test_a_published_bank_loads_and_runs_on_this_comfyui(fmt):
         core = host.bank.expert_linear(x, expert)
         assert torch.equal(core, expert_linear_sliced(host.bank, x, expert))
         assert ((core.float() - reference).norm() / reference.norm()).item() < 0.02
+
+
+def test_vae_fused_silu_matches_swish():
+    from comfy.ldm.hunyuan_image_3.vae import HunyuanImage3VAEResnetBlock, swish
+    import comfy.ops
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 2, 8, 8)
+    torch.testing.assert_close(swish(x), x * torch.sigmoid(x), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(swish(x.clone(), inplace=True), x * torch.sigmoid(x), atol=1e-6, rtol=1e-6)
+
+    block = HunyuanImage3VAEResnetBlock(32, 32, operations=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        got = block(x)
+        h = block.norm1(x)
+        h = block.conv1(h * torch.sigmoid(h))
+        h = block.norm2(h)
+        h = block.conv2(h * torch.sigmoid(h))
+        expected = x + h
+    torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_condition_on_image_runs_vision_tower_once(monkeypatch):
+    import comfy_extras.nodes_hunyuan_image_3 as nodes_mod
+    import comfy.clip_model
+    import comfy.model_management
+
+    calls = {"model": 0, "padded": 0}
+
+    class _FakeVAE:
+        def encode(self, img):
+            return torch.zeros(1, 32, 1, 64, 64)
+
+    class _FakeClipVision:
+        config = {"patch_size": 16}
+        load_device = torch.device("cpu")
+        image_mean = [0.5, 0.5, 0.5]
+        image_std = [0.5, 0.5, 0.5]
+        patcher = object()
+
+        def model(self, pixel_values=None, intermediate_output=None):
+            calls["model"] += 1
+            return (torch.zeros(1, 512, 1152),)
+
+    class _FakeModel:
+        class model:
+            class diffusion_model:
+                @staticmethod
+                def vision_aligner(x):
+                    return torch.zeros(x.shape[0], x.shape[1], 64, dtype=x.dtype)
+
+    monkeypatch.setattr(comfy.model_management, "load_model_gpu", lambda p: None)
+    monkeypatch.setattr(comfy.model_management, "intermediate_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        comfy.clip_model, "siglip2_preprocess",
+        lambda *a, **k: torch.zeros(1, 3, 256, 512))
+
+    def _fake_padded(clip_vision, pixels, ph, pw):
+        calls["padded"] += 1
+        return torch.zeros(1, 1024, 1152)
+
+    monkeypatch.setattr(nodes_mod, "_padded_tower_tokens", _fake_padded)
+    cfg = SimpleNamespace(image_base_size=1024)
+    image = torch.zeros(1, 800, 1600, 3)
+
+    nodes_mod._condition_on_image(_FakeModel(), image, _FakeVAE(), _FakeClipVision(), cfg, 1.0, 1.0, True)
+    assert calls == {"model": 0, "padded": 1}
+
+    calls = {"model": 0, "padded": 0}
+    nodes_mod._condition_on_image(_FakeModel(), image, _FakeVAE(), _FakeClipVision(), cfg, 1.0, 1.0, False)
+    assert calls == {"model": 1, "padded": 0}
+
+
+def test_diffusion_run_cache_prefix_kv_matches_full_forward():
+    from comfy.ldm.hunyuan_image_3.model import DiffusionRunCache, HunyuanImage3
+    from comfy.ldm.hunyuan_image_3.ops import QuantlessMoEOps
+    from test_hunyuan_image_3 import make_params
+
+    torch.manual_seed(0)
+    params = make_params(vocab_size=64, patch_embed_hidden_dim=32, num_hidden_layers=2,
+                         num_experts=4, moe_topk=2, moe_intermediate_size=16, hidden_size=32,
+                         num_attention_heads=4, num_key_value_heads=2, attention_head_dim=8,
+                         vae_latent_channels=32, image_token_id=10, cfg_distilled=True, use_meanflow=True)
+    model = HunyuanImage3(params, dtype=torch.float32, device="cpu", operations=QuantlessMoEOps)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape) * 0.05)
+
+    cond_latent = [torch.randn(1, 32, 2, 2)]
+    cond_vit = [torch.randn(1, 4, 32)]
+    cond_vit_grid = [torch.tensor([2, 2])]
+    pos_ids = torch.tensor([1, 2, 10, 10, 10, 10, 3, 10, 10, 10, 10, 4, 5, 6, 7, 10, 10, 10, 10])
+    neg_ids = torch.tensor([1, 9, 10, 10, 10, 10, 3, 10, 10, 10, 10, 4, 5, 6, 7, 10, 10, 10, 10])
+    sample_sigmas = torch.tensor([1.0, 0.7, 0.3, 0.0])
+    guidance = torch.tensor([2500.0])
+
+    run_cache = DiffusionRunCache()
+    with torch.no_grad():
+        for step_idx in range(3):
+            x = torch.randn(1, 32, 1, 2, 2)
+            sigma = sample_sigmas[step_idx:step_idx + 1]
+            t = sigma * 1000.0
+            for uuid, ids in (("pos", pos_ids), ("neg", neg_ids)):
+                ref = model(x, t, guidance=guidance, ids=ids, cond_latent=cond_latent,
+                            cond_vit=cond_vit, cond_vit_grid=cond_vit_grid,
+                            transformer_options={"sample_sigmas": sample_sigmas, "sigmas": sigma,
+                                                 "uuids": [uuid]})
+                got = model(x, t, guidance=guidance, ids=ids, cond_latent=cond_latent,
+                            cond_vit=cond_vit, cond_vit_grid=cond_vit_grid,
+                            transformer_options={"sample_sigmas": sample_sigmas, "sigmas": sigma,
+                                                 "uuids": [uuid], "hy3_run_cache": run_cache})
+                torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-3)
+        assert len(run_cache._prefix_entries) == 2
+        run_cache.clear()
+        assert len(run_cache._prefix_entries) == 0
+        assert run_cache._mask is None and run_cache._freqs is None and run_cache._suffix_mask is None

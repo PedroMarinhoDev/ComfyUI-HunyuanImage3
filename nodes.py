@@ -271,16 +271,17 @@ def _condition_on_image(model, image, vae, clip_vision, config, vit_strength, la
     pixels = comfy.clip_model.siglip2_preprocess(
         image.to(clip_vision.load_device), size=-1, patch_size=patch_size, num_patches=COND_PATCH_LIMIT,
         mean=clip_vision.image_mean, std=clip_vision.image_std, crop=False).float()
-    tokens = clip_vision.model(pixel_values=pixels, intermediate_output=-2)[0]
-    tokens = tokens.to(comfy.model_management.intermediate_device())
     patch_height, patch_width = (size // patch_size for size in pixels.shape[-2:])
-    assert tokens.shape[1] == patch_height * patch_width, \
-        f"the tower returned {tokens.shape[1]} tokens for a {patch_height}x{patch_width} grid"
     if reference_vit_padding and patch_height * patch_width < COND_PATCH_LIMIT:
         tokens = _padded_tower_tokens(clip_vision, pixels, patch_height, patch_width)
         tokens = tokens.to(comfy.model_management.intermediate_device())
         assert tokens.shape[1] == COND_PATCH_LIMIT, \
             f"padded tower run has {tokens.shape[1]} tokens, not {COND_PATCH_LIMIT}"
+    else:
+        tokens = clip_vision.model(pixel_values=pixels, intermediate_output=-2)[0]
+        tokens = tokens.to(comfy.model_management.intermediate_device())
+        assert tokens.shape[1] == patch_height * patch_width, \
+            f"the tower returned {tokens.shape[1]} tokens for a {patch_height}x{patch_width} grid"
     cond_vit = model.model.diffusion_model.vision_aligner(tokens.to(cond_latent.dtype)) * vit_strength
     return {
         "latent": cond_latent,

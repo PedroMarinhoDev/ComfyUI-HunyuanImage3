@@ -350,3 +350,20 @@ def test_a_published_bank_loads_and_runs_on_this_comfyui(fmt):
         core = host.bank.expert_linear(x, expert)
         assert torch.equal(core, expert_linear_sliced(host.bank, x, expert))
         assert ((core.float() - reference).norm() / reference.norm()).item() < 0.02
+
+
+def test_latent_preview_rgb_factors():
+    from PIL import Image
+    from latent_preview import Latent2RGBPreviewer
+    from hy3pack.latent_formats import HunyuanImage3
+
+    fmt = HunyuanImage3()
+    assert fmt.latent_rgb_factors is not None
+    assert len(fmt.latent_rgb_factors) == fmt.latent_channels
+    assert all(len(row) == 3 for row in fmt.latent_rgb_factors)
+    assert fmt.latent_rgb_factors_bias is not None and len(fmt.latent_rgb_factors_bias) == 3
+
+    previewer = Latent2RGBPreviewer(fmt.latent_rgb_factors, fmt.latent_rgb_factors_bias)
+    z = torch.randn(1, fmt.latent_channels, 1, 8, 8)
+    img = previewer.decode_latent_to_preview(z)
+    assert isinstance(img, Image.Image) and img.mode == "RGB" and img.size == (8, 8)

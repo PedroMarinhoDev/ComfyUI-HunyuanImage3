@@ -23,8 +23,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def swish(x):
-    return x * torch.sigmoid(x)
+def swish(x, inplace=False):
+    return F.silu(x, inplace=inplace)
 
 
 class HunyuanImage3VAEResnetBlock(nn.Module):
@@ -40,8 +40,8 @@ class HunyuanImage3VAEResnetBlock(nn.Module):
             self.nin_shortcut = operations.Conv3d(in_channels, self.out_channels, kernel_size=1, stride=1, padding=0, dtype=dtype, device=device)
 
     def forward(self, x):
-        h = self.conv1(swish(self.norm1(x)))
-        h = self.conv2(swish(self.norm2(h)))
+        h = self.conv1(swish(self.norm1(x), inplace=True))
+        h = self.conv2(swish(self.norm2(h), inplace=True))
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
         return x + h
@@ -180,7 +180,7 @@ class HunyuanImage3VAEEncoder(nn.Module):
 
         group_size = self.block_out_channels[-1] // (2 * self.z_channels)
         shortcut = h.view(h.shape[0], 2 * self.z_channels, group_size, *h.shape[2:]).mean(dim=2)
-        h = self.conv_out(swish(self.norm_out(h)))
+        h = self.conv_out(swish(self.norm_out(h), inplace=True))
         return h + shortcut
 
 
@@ -238,7 +238,7 @@ class HunyuanImage3VAEDecoder(nn.Module):
             if hasattr(self.up[i_level], "upsample"):
                 h = self.up[i_level].upsample(h)
 
-        return self.conv_out(swish(self.norm_out(h)))
+        return self.conv_out(swish(self.norm_out(h), inplace=True))
 
 
 class HunyuanImage3VAE(nn.Module):

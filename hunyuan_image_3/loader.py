@@ -132,6 +132,17 @@ def _patcher_factory(checkpoint_path, disable_dynamic=False):
     return load_hunyuan_image_3(checkpoint_path, disable_dynamic=disable_dynamic)[0]
 
 
+def _run_cache_wrapper(run_cache):
+    """Clear cached masks, RoPE tables and prefix K/V around each sampling run."""
+    def wrapper(executor, *args, **kwargs):
+        run_cache.clear()
+        try:
+            return executor(*args, **kwargs)
+        finally:
+            run_cache.clear()
+    return wrapper
+
+
 def load_hunyuan_image_3(checkpoint_path, disable_dynamic=False):
     """Returns `(model_patcher, tokenizer)`.
 
@@ -141,7 +152,9 @@ def load_hunyuan_image_3(checkpoint_path, disable_dynamic=False):
     """
     from tokenizers import Tokenizer
 
-    from .model import HEAD_PREFIXES, params_from_config
+    import comfy.patcher_extension
+
+    from .model import HEAD_PREFIXES, DiffusionRunCache, params_from_config
     from .model_base import HunyuanImage3Model, HunyuanImage3ModelConfig
 
     state_dict = comfy.utils.load_torch_file(checkpoint_path)
@@ -190,4 +203,8 @@ def load_hunyuan_image_3(checkpoint_path, disable_dynamic=False):
                          f" ({len(loaded.unexpected_keys)} total)")
 
     model.tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
+    run_cache = DiffusionRunCache()
+    patcher.model_options.setdefault("transformer_options", {})["hy3_run_cache"] = run_cache
+    patcher.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
+                                 "hy3_run_cache", _run_cache_wrapper(run_cache))
     return patcher, model.tokenizer
